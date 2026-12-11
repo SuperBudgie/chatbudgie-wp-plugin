@@ -20,10 +20,12 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '7.4'
-          tools: wp-cli
+          # dist-archive-command v3.1.0 requires WP-CLI 2.x.
+          tools: wp-cli:2.12.0
           github-token: ''
 
       - name: Install dist-archive-command
+        if: contains(github.ref, '-')
         run: wp package install wp-cli/dist-archive-command:v3.1.0
 
       - name: Install dependencies
