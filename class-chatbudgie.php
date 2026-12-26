@@ -602,7 +602,7 @@ class ChatBudgie {
 	/**
 	 * Check whether a post can be included in public search.
 	 *
-	 * @param WP_Post $post The post to check.
+	 * @param object $post Post or chunk row with visibility fields.
 	 * @return bool
 	 */
 	private static function is_indexable_post( $post ) {
@@ -688,12 +688,7 @@ class ChatBudgie {
 			error_log( 'ChatBudgie: Post saved, scheduling index ' . $post_id );
 		} else {
 			// Remove any previous index when a post becomes protected or unpublished.
-			$this->delete_post_vectors( $post_id );
-			$this->delete_post_chunks( $post_id );
-			$this->delete_post_index_time( $post_id );
-
-			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-			error_log( 'ChatBudgie: Deleted index for non-public post ' . $post_id . ' (status: ' . $post->post_status . ')' );
+			$this->handle_post_delete( $post_id );
 		}
 	}
 
@@ -705,7 +700,10 @@ class ChatBudgie {
 	 */
 	public function handle_post_delete( $post_id ) {
 		// Delete vectors for this post.
-		$this->delete_post_vectors( $post_id );
+		if ( ! $this->delete_post_vectors( $post_id ) ) {
+			// Keep chunk IDs available for retry during the next full build.
+			return;
+		}
 
 		// Delete chunk data.
 		$this->delete_post_chunks( $post_id );
@@ -714,14 +712,14 @@ class ChatBudgie {
 		$this->delete_post_index_time( $post_id );
 
 		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-		error_log( 'ChatBudgie: Deleted index for deleted post ' . $post_id );
+		error_log( 'ChatBudgie: Deleted index for post ' . $post_id );
 	}
 
 	/**
 	 * Delete all vector entries for a specific post
 	 *
 	 * @param int $post_id The WordPress post ID.
-	 * @return void
+	 * @return bool Whether vector deletion completed.
 	 */
 	private function delete_post_vectors( $post_id ) {
 		global $wpdb;
@@ -746,9 +744,11 @@ class ChatBudgie {
 				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 				error_log( 'ChatBudgie: Deleted ' . count( $chunk_ids ) . ' vectors for post ' . $post_id );
 			}
+			return true;
 		} catch ( Exception $e ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 			error_log( 'ChatBudgie: Error deleting vectors for post ' . $post_id . ': ' . $e->getMessage() );
+			return false;
 		}
 	}
 
@@ -780,7 +780,6 @@ class ChatBudgie {
 				$args = array(
 					'post_type'      => array( 'post', 'page', 'product' ),
 					'post_status'    => 'publish',
-					'has_password'   => false,
 					'posts_per_page' => $posts_per_page,
 					'paged'          => $paged,
 					'orderby'        => 'ID',
@@ -792,7 +791,12 @@ class ChatBudgie {
 				if ( $query->have_posts() ) {
 					while ( $query->have_posts() ) {
 						$query->the_post();
-						$post_id = get_the_ID();
+						$post_id = $query->post->ID;
+						if ( ! self::is_indexable_post( $query->post ) ) {
+							$this->handle_post_delete( $post_id );
+							continue;
+						}
+
 						// Schedule each post indexing as a separate async task.
 						$action_id = $this->schedule_post_index( $post_id );
 						if ( $action_id ) {
@@ -1151,15 +1155,17 @@ class ChatBudgie {
 			$query_args[] = $pair[1];
 		}
 
-		$query          = "SELECT post_id, chunk_id, chunk_text FROM {$chunk_table} WHERE " . implode( ' OR ', $conditions );
+		$query          = "SELECT c.post_id, c.chunk_id, c.chunk_text, p.post_status, p.post_password, p.post_type
+			FROM {$chunk_table} c
+			INNER JOIN {$wpdb->posts} p ON p.ID = c.post_id
+			WHERE " . implode( ' OR ', $conditions );
 		$prepared_query = $wpdb->prepare( $query, $query_args ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is escaped and conditions contain placeholders only.
 		if ( ! is_string( $prepared_query ) || '' === $prepared_query ) {
 			return array();
 		}
 
 		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$prepared_query, // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Query was prepared immediately above.
-			'ARRAY_A'
+			$prepared_query // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Query was prepared immediately above.
 		);
 		if ( ! is_array( $rows ) ) {
 			return array();
@@ -1167,8 +1173,11 @@ class ChatBudgie {
 
 		$chunk_texts = array();
 		foreach ( $rows as $row ) {
-			$vector_id                 = (int) $row['post_id'] . '_' . (int) $row['chunk_id'];
-			$chunk_texts[ $vector_id ] = (string) $row['chunk_text'];
+			if ( ! self::is_indexable_post( $row ) ) {
+				continue;
+			}
+			$vector_id                 = (int) $row->post_id . '_' . (int) $row->chunk_id;
+			$chunk_texts[ $vector_id ] = (string) $row->chunk_text;
 		}
 
 		return $chunk_texts;
@@ -1859,12 +1868,7 @@ class ChatBudgie {
 		}
 
 		$post = get_post( $doc_id );
-		if (
-			! $post
-			|| 'publish' !== $post->post_status
-			|| ! empty( $post->post_password )
-			|| ! in_array( $post->post_type, array( 'post', 'page', 'product' ), true )
-		) {
+		if ( ! $post || ! self::is_indexable_post( $post ) ) {
 			wp_send_json_error( array( 'message' => __( 'Document not found.', 'chatbudgie' ) ), 404 );
 		}
 
@@ -1913,7 +1917,10 @@ class ChatBudgie {
 			$semantic_score = isset( $candidate['score'] ) ? (float) $candidate['score'] : 0.0;
 			$parts          = explode( '_', $vector_id, 2 );
 			$post_id        = (int) $parts[0];
-			$chunk_text     = $chunk_texts[ $vector_id ] ?? '';
+			if ( ! isset( $chunk_texts[ $vector_id ] ) ) {
+				continue;
+			}
+			$chunk_text    = $chunk_texts[ $vector_id ];
 			$keyword_score  = $this->calculate_keyword_match( $chunk_text, $keywords );
 
 			if ( $semantic_score < 0.2 && 0.0 === $keyword_score ) {
