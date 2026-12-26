@@ -600,6 +600,18 @@ class ChatBudgie {
 	}
 
 	/**
+	 * Check whether a post can be included in public search.
+	 *
+	 * @param WP_Post $post The post to check.
+	 * @return bool
+	 */
+	private static function is_indexable_post( $post ) {
+		return 'publish' === $post->post_status
+			&& '' === $post->post_password
+			&& in_array( $post->post_type, array( 'post', 'page', 'product' ), true );
+	}
+
+	/**
 	 * Schedule a single post index via Action Scheduler
 	 * Checks if the post needs indexing before scheduling
 	 *
@@ -621,8 +633,7 @@ class ChatBudgie {
 			return null;
 		}
 
-		// Skip if post is not published.
-		if ( 'publish' !== $post->post_status || ! in_array( $post->post_type, array( 'post', 'page', 'product' ), true ) ) {
+		if ( ! self::is_indexable_post( $post ) ) {
 			return null;
 		}
 
@@ -670,20 +681,19 @@ class ChatBudgie {
 			return;
 		}
 
-		// Post is published - schedule indexing.
-		if ( 'publish' === $post->post_status ) {
+		if ( self::is_indexable_post( $post ) ) {
 			$this->schedule_post_index( $post_id );
 
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 			error_log( 'ChatBudgie: Post saved, scheduling index ' . $post_id );
 		} else {
-			// Post is not published - remove index if exists.
+			// Remove any previous index when a post becomes protected or unpublished.
 			$this->delete_post_vectors( $post_id );
 			$this->delete_post_chunks( $post_id );
 			$this->delete_post_index_time( $post_id );
 
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-			error_log( 'ChatBudgie: Deleted index for unpublished post ' . $post_id . ' (status: ' . $post->post_status . ')' );
+			error_log( 'ChatBudgie: Deleted index for non-public post ' . $post_id . ' (status: ' . $post->post_status . ')' );
 		}
 	}
 
@@ -770,6 +780,7 @@ class ChatBudgie {
 				$args = array(
 					'post_type'      => array( 'post', 'page', 'product' ),
 					'post_status'    => 'publish',
+					'has_password'   => false,
 					'posts_per_page' => $posts_per_page,
 					'paged'          => $paged,
 					'orderby'        => 'ID',
@@ -834,10 +845,9 @@ class ChatBudgie {
 			throw new Exception( esc_html( 'Post not found: ' . $safe_post_id ) );
 		}
 
-		// Skip if post is not published.
-		if ( 'publish' !== $post->post_status || ! in_array( $post->post_type, array( 'post', 'page', 'product' ), true ) ) {
+		if ( ! self::is_indexable_post( $post ) ) {
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-			error_log( 'ChatBudgie: Skipping post ' . $post_id . ' - not published or wrong post type' );
+			error_log( 'ChatBudgie: Skipping post ' . $post_id . ' - not eligible for indexing' );
 			return;
 		}
 
